@@ -1,0 +1,80 @@
+
+
+/* css police */
+
+.poppins-semibold {
+  font-family: "Poppins", sans-serif;
+  font-weight: 200;
+  font-style: normal;
+}
+
+
+/* titre article */
+.titre_prod{
+    font-family: "Poppins", sans-serif;
+    font-weight: bold;
+    color: black;
+    text-align: center;
+}
+
+/* block image */
+.img_desc{
+    
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    object-fit: contain;
+    display: block;
+    
+}
+
+.produit img{
+     height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    object-fit: contain;
+    display: block;
+}
+
+/* block prix */
+.px{
+    font-family: "Poppins", sans-serif;
+    font-weight: bold;
+    color: brown;
+    display:flex;
+}
+
+/* block status */
+.statut{
+    font-style: italic;
+    display: flex;
+}
+
+.produit{
+    
+    display: flex;
+    flex-wrap: wrap;           
+    flex-direction: column; 
+    width:100px;
+    border: 1px solid gray;
+    padding: 8px;
+    margin: 8px;          
+}
+
+.bloc {
+  display: flex;          
+  flex-direction: column; 
+  gap: 10px;              
+  border: 1px solid; 
+  padding: 10px;
+  
+}
+
+.produits-container {
+  display: flex;
+  flex-wrap: wrap;       /* Permet le retour à la ligne */
+  gap: 20px;             /* Espacement entre les produits */
+  
+}

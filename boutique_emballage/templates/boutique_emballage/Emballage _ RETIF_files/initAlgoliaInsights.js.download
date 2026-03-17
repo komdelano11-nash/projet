@@ -1,0 +1,338 @@
+/**
+ * Algolia Insights tracking for Hyva - Full adaptation from original insights.js
+ */
+
+const initAlgoliaInsights = function() {
+    if (!algoliaConfig) {
+        return;
+    }
+
+    const USE_GLOBALS = true;
+
+    const algoliaInsights = {
+        config            : null,
+        defaultIndexName  : null,
+        isTracking        : false,
+
+        initialize() {
+            this.bindConsentButtonClick(algoliaConfig);
+            this.track(algoliaConfig);
+        },
+
+        useCookie() {
+            return !this.config.cookieConfiguration.cookieRestrictionModeEnabled
+                || !!this.getCookie(this.config.cookieConfiguration.consentCookieName);
+        },
+
+        getCookie(name) {
+            if (!name) return '';
+            const value = "; " + document.cookie;
+            const parts = value.split("; " + name + "=");
+            if (parts.length === 2) {
+                return parts.pop().split(";").shift();
+            }
+            return '';
+        },
+
+        clearCookie(name) {
+            document.cookie = name + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+        },
+
+        determineUserToken() {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+            if (!algoliaAnalytics) return null;
+            return algoliaAnalytics.getAuthenticatedUserToken() || algoliaAnalytics.getUserToken();
+        },
+
+        track(algoliaConfig) {
+            this.config = algoliaConfig;
+            this.defaultIndexName = algoliaConfig.indexName + '_products';
+
+            if (this.isTracking) {
+                return;
+            }
+
+            if (
+                algoliaConfig.ccAnalytics.enabled ||
+                algoliaConfig.personalization.enabled
+            ) {
+                this.initializeAnalytics();
+                this.bindData();
+                this.bindEvents();
+
+                this.isTracking = true;
+            }
+        },
+
+        initializeAnalytics(partial = false) {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+
+            if (!algoliaAnalytics) {
+                return;
+            }
+
+            algoliaAnalytics.init({
+                appId         : this.config.applicationId,
+                apiKey        : this.config.apiKey,
+                useCookie     : this.useCookie(),
+                cookieDuration: Number(
+                    this.config.cookieConfiguration.cookieDuration
+                ),
+                partial
+            });
+
+            const userAgent = 'insights-js-in-magento (' + this.config.extensionVersion + ')';
+            algoliaAnalytics.addAlgoliaAgent(userAgent);
+
+            const userToken = this.getCookie(this.config.cookieConfiguration.customerTokenCookie);
+            const unsetAuthenticationToken = this.getCookie('unset_authentication_token');
+            if (userToken && userToken !== '') {
+                algoliaAnalytics.setAuthenticatedUserToken(userToken);
+            } else if (unsetAuthenticationToken && unsetAuthenticationToken !== '') {
+                algoliaAnalytics.setAuthenticatedUserToken('undefined');
+                this.clearCookie('unset_authentication_token');
+            }
+        },
+
+        bindData: function () {
+            const persoConfig = this.config.personalization;
+
+            if (
+                persoConfig.enabled &&
+                persoConfig.clickedEvents.productRecommended.enabled
+            ) {
+                const elements = document.querySelectorAll(persoConfig.clickedEvents.productRecommended.selector);
+                elements.forEach((element) => {
+                    const priceBox = element.querySelector('[data-role="priceBox"]');
+                    if (priceBox) {
+                        const objectId = priceBox.getAttribute('data-product-id');
+                        element.setAttribute('data-objectid', objectId);
+                    }
+                });
+            }
+        },
+
+        bindEvents() {
+            this.bindClickedEvents();
+            this.bindViewedEvents();
+
+        },
+
+        bindClickedEvents() {
+            const self = this;
+
+            // Autocomplete click tracking
+            document.addEventListener('autocomplete:selected', function(e) {
+                if (e.detail && e.detail.suggestion) {
+                    const suggestion = e.detail.suggestion;
+                    const eventData = self.buildEventData(
+                        'Clicked',
+                        suggestion.objectID,
+                        suggestion.__indexName,
+                        suggestion.__position,
+                        suggestion.__queryID
+                    );
+                    self.trackClick(eventData);
+                }
+            });
+
+            if (this.config.ccAnalytics.enabled) {
+                document.addEventListener('click', function(event) {
+                    const target = event.target.closest(self.config.ccAnalytics.ISSelector);
+                    if (!target) return;
+                    if (target.dataset.clicked) return;
+
+                    const eventData = self.buildEventData(
+                        'Clicked',
+                        target.dataset.objectid,
+                        target.dataset.indexname,
+                        target.dataset.position,
+                        target.dataset.queryid
+                    );
+
+                    self.trackClick(eventData);
+                    target.dataset.clicked = 'true';
+                });
+            }
+
+            if (this.config.personalization.enabled) {
+                const clickEvents = Object.keys(this.config.personalization.clickedEvents);
+
+                for (let i = 0; i < clickEvents.length; i++) {
+                    const clickEvent = this.config.personalization.clickedEvents[clickEvents[i]];
+                    if (clickEvent.enabled && clickEvent.method === 'clickedObjectIDs') {
+                        document.addEventListener('click', function(e) {
+                            const target = e.target.closest(clickEvent.selector);
+                            if (!target) return;
+                            if (target.dataset.clicked) return;
+
+                            const event = self.getClickedEventBySelector(clickEvent.selector);
+                            const eventData = self.buildEventData(
+                                event.eventName,
+                                target.dataset.objectid,
+                                target.dataset.indexname || self.defaultIndexName
+                            );
+
+                            self.trackClick(eventData);
+                            target.dataset.clicked = 'true';
+                        });
+                    }
+                }
+
+                // Filter clicked tracking
+                if (this.config.personalization.filterClicked.enabled) {
+                    const createISWidgetContainer = function (attributeName) {
+                        var div = document.createElement("div");
+                        div.className = "is-widget-container-" + attributeName.split(".").join("_");
+                        div.dataset.attr = attributeName;
+                        return div;
+                    };
+
+                    const facets = this.config.facets;
+                    const containers = [];
+                    for (var i = 0; i < facets.length; i++) {
+                        var elem = createISWidgetContainer(facets[i].attribute);
+                        containers.push("." + elem.className);
+                    }
+
+                    const selectors = document.querySelectorAll(containers.join(", "));
+                    selectors.forEach((element) => {
+                        element.addEventListener(
+                            "click",
+                            function () {
+                                const attribute = this.dataset.attr;
+
+                                // Find checkbox in this container
+                                const checkbox = this.querySelector('input[type="checkbox"]');
+
+                                if (checkbox && !checkbox.checked) {
+                                    const filter = attribute + ":" + checkbox.value;
+                                    self.trackFilterClick([filter]);
+                                }
+                            },
+                            { capture: true }
+                        );
+                    });
+                }
+            }
+        },
+
+        getClickedEventBySelector(selector) {
+            const events = this.config.personalization.clickedEvents;
+            const keys = Object.keys(events);
+
+            for (let i = 0; i < keys.length; i++) {
+                if (events[keys[i]].selector === selector) {
+                    return events[keys[i]];
+                }
+            }
+
+            return {};
+        },
+
+        bindViewedEvents() {
+            const self = this;
+
+            if (!this.config.personalization.enabled) {
+                return;
+            }
+
+            const viewConfig = this.config.personalization.viewedEvents.viewProduct;
+            if (viewConfig.enabled) {
+                document.addEventListener('DOMContentLoaded', function() {
+                    if (document.body.classList.contains('catalog-product-view')) {
+                        const productInput = document.querySelector('#product_addtocart_form input[name="product"]');
+                        const objectId = productInput ? productInput.value : null;
+                        if (objectId) {
+                            const viewData = self.buildEventData(
+                                viewConfig.eventName,
+                                objectId,
+                                self.defaultIndexName
+                            );
+                            self.trackView(viewData);
+                        }
+                    }
+                });
+            }
+        },
+
+        buildEventData(eventName, objectId, indexName, position = null, queryId = null) {
+            const eventData = {
+                eventName: eventName,
+                objectIDs: [objectId + ''],
+                index    : indexName,
+            };
+
+            // Only add position if we have queryID (search context)
+            if (position && queryId) {
+                eventData.positions = [parseInt(position)];
+                eventData.queryID = queryId;
+            } else if (queryId) {
+                eventData.queryID = queryId;
+            }
+            // If position without queryID, ignore position (not a search result)
+
+            return eventData;
+        },
+
+        trackClick(eventData) {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+            if (!algoliaAnalytics) return;
+
+            if (eventData.queryID) {
+                algoliaAnalytics.clickedObjectIDsAfterSearch(eventData);
+            } else {
+                algoliaAnalytics.clickedObjectIDs(eventData);
+            }
+        },
+
+        trackFilterClick(filters) {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+            if (!algoliaAnalytics) return;
+
+            const eventData = {
+                index    : this.defaultIndexName,
+                eventName: this.config.personalization.filterClicked.eventName,
+                filters  : filters,
+            };
+
+            algoliaAnalytics.clickedFilters(eventData);
+        },
+
+        trackView(eventData) {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+            if (!algoliaAnalytics) return;
+
+            algoliaAnalytics.viewedObjectIDs(eventData);
+        },
+
+        trackConversion(eventData) {
+            const algoliaAnalytics = window.AlgoliaAnalytics?.default || window.AlgoliaAnalytics;
+            if (!algoliaAnalytics) return;
+
+            if (eventData.queryID) {
+                algoliaAnalytics.convertedObjectIDsAfterSearch(eventData);
+            } else {
+                algoliaAnalytics.convertedObjectIDs(eventData);
+            }
+        },
+
+        bindConsentButtonClick(algoliaConfig) {
+            document.addEventListener('click', (event) => {
+                if (event.target.matches(algoliaConfig.cookieConfiguration.cookieAllowButtonSelector)) {
+                    event.preventDefault();
+                    this.initializeAnalytics(true);
+                }
+            });
+        }
+    };
+
+    // Auto-initialize
+    algoliaInsights.initialize();
+
+    if (USE_GLOBALS) {
+        window.algoliaInsights = algoliaInsights;
+    }
+
+    return algoliaInsights;
+};

@@ -1,0 +1,1617 @@
+/**
+ * Externalized from algolia-form.phtml for better performance
+ */
+
+const initAlgolia = function () {
+    if (!algoliaConfig) return;
+
+    // Set customerGroupId from cache BEFORE transformItems runs (FPC/Fastly compatible)
+    try {
+        const cache = JSON.parse(localStorage.getItem('mage-cache-storage') || '{}');
+        if (cache.customer?.group_id !== undefined) {
+            algoliaConfig.customerGroupId = parseInt(cache.customer.group_id, 10);
+        }
+    } catch (e) {}
+
+    // Listen for updates after render (in case group changes or cache was empty)
+    window.addEventListener('private-content-loaded', (event) => {
+        const groupId = event.detail?.data?.customer?.group_id;
+        if (groupId === undefined) return;
+        const newGroupId = parseInt(groupId, 10);
+        if (algoliaConfig.customerGroupId !== newGroupId) {
+            algoliaConfig.customerGroupId = newGroupId;
+            updatePricesForGroup(newGroupId);
+        }
+    });
+
+    // Pre-fetch categories ASAP to reduce CLS (call as early as possible in initAlgolia)
+    const categoriesPromise = (algoliaConfig.isCategoryPage && algoliaConfig.categoryId)
+        ? fetch(`/menueditor/index/categoriesjson?category_id=${algoliaConfig.categoryId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify([{}])
+        })
+            .then(res => {
+                return res.json();
+            })
+            .catch(error => {
+                console.error('[CATEGORIES] Error pre-fetching:', error);
+                return null;
+            })
+        : Promise.resolve(null);
+
+    // Utils
+    const normalizeUrl = (url) => {
+        if (!url) return url;
+
+        if (!url.startsWith(algoliaConfig.baseUrl)) {
+            try {
+                const urlObj = new URL(url);
+                return (
+                    algoliaConfig.baseUrl +
+                    urlObj.pathname +
+                    urlObj.search +
+                    urlObj.hash
+                );
+            } catch {
+                return url;
+            }
+        }
+
+        return url;
+    };
+
+    // Format date to dd/mm/yyyy
+    const formatDate = (dateString) => {
+        const date = new Date(dateString);
+        const day = String(date.getDate()).padStart(2, '0');
+        const month = String(date.getMonth() + 1).padStart(2, '0');
+        const year = date.getFullYear();
+        return `${day}/${month}/${year}`;
+    };
+
+    // Get min_options for a facet from config
+    const getFacetMinOptions = (attributeName) => {
+        const facetConfig = algoliaConfig.facets?.find(f => f.attribute === attributeName);
+        return facetConfig?.min_options ? parseInt(facetConfig.min_options, 10) : 0;
+    };
+
+    // Update prices in DOM for a specific customer group
+    const updatePricesForGroup = (groupId) => {
+        document.querySelectorAll('[data-group-prices]').forEach(el => {
+            try {
+                const priceData = JSON.parse(el.dataset.groupPrices);
+                const groupPrice = priceData.groupPrices?.[groupId];
+
+                if (groupPrice !== undefined && groupPrice < priceData.finalPrice) {
+                    const taxRate = priceData.taxRate || 1.2;
+                    const newPriceInclTax = groupPrice * taxRate;
+                    const oldPrice = priceData.finalPrice;
+                    const oldPriceInclTax = oldPrice * taxRate;
+                    const discountPercent = Math.round((oldPrice - groupPrice) / oldPrice * 1000) / 10;
+                    const discountPercentInclTax = Math.round((oldPriceInclTax - newPriceInclTax) / oldPriceInclTax * 1000) / 10;
+
+                    // Update final price elements
+                    const priceEl = el.querySelector('.js-final-price');
+                    const priceInclEl = el.querySelector('.js-final-price-including-tax');
+
+                    if (priceEl) priceEl.textContent = hyva.formatPrice(groupPrice);
+                    if (priceInclEl) priceInclEl.textContent = hyva.formatPrice(newPriceInclTax);
+
+                    // Add/update old-price section with strikethrough
+                    let oldPriceWrapper = el.querySelector('.old-price');
+                    if (!oldPriceWrapper) {
+                        oldPriceWrapper = document.createElement('div');
+                        oldPriceWrapper.className = 'mr-2 text-sm text-gray-700 price-wrapper old-price';
+                        el.prepend(oldPriceWrapper);
+                    }
+
+                    oldPriceWrapper.innerHTML = `
+                        <span class="inline-block text-sm font-bold text-gray-700 -price">
+                            <span x-show="Alpine.store('price').showPriceInclTax" x-cloak class="inline-block">
+                                <span class="relative before:content-[''] before:absolute before:left-0 before:right-0 before:top-1/2 before:border before:border-red before:-rotate-3">
+                                    <span>${hyva.formatPrice(oldPriceInclTax)}</span>
+                                    <span class="text-grey">${algoliaConfig.translations.inclTax || 'TTC'}</span>
+                                </span>
+                                <span class="p-1 ml-2 text-sm rounded-full bg-grey-lighter text-red">
+                                    -${discountPercentInclTax} %
+                                </span>
+                            </span>
+                            <span x-show="!Alpine.store('price').showPriceInclTax" class="inline-block">
+                                <span class="relative before:content-[''] before:absolute before:left-0 before:right-0 before:top-1/2 before:border before:border-red before:-rotate-3">
+                                    <span>${hyva.formatPrice(oldPrice)}</span>
+                                    <span class="text-grey">${algoliaConfig.translations.exclTax || 'HT'}</span>
+                                </span>
+                                <span class="p-1 ml-2 text-sm rounded-full bg-grey-lighter text-red">
+                                    -${discountPercent} %
+                                </span>
+                            </span>
+                        </span>
+                    `;
+
+                    // Hide prime price section (parent div with text-red class containing the prime card)
+                    const primeSection = el.querySelector('.flex.flex-col.flex-wrap.gap-0 > .text-red');
+                    if (primeSection) primeSection.style.display = 'none';
+                }
+            } catch (e) {
+                console.error('[Algolia] Error updating price:', e);
+            }
+        });
+    };
+
+    // Module variables
+    let searchInstance = null;
+    let miraklFetching = false;
+    let miraklLoaded = false;
+    let skeletonRemoved = false;
+    let miraklProductAds = [];
+    let autocompleteInitialized = false;
+
+    // Constants
+    const MIRAKL_PRODUCT_AD_UNIT_1_POS = 4;
+    const MIRAKL_PRODUCT_AD_UNIT_2_POS = 16;
+    const MIRAKL_PRODUCT_AD_UNIT_COUNT = 4;
+
+    /**
+     * Load external script dynamically
+     */
+    function loadScript(url) {
+        let script = document.createElement('script');
+        script.setAttribute('type', 'text/javascript');
+        script.setAttribute('src', url);
+        document.head.append(script);
+        return new Promise((resolve) => script.addEventListener('load', resolve));
+    }
+
+    /**
+     * Load multiple scripts
+     */
+    function loadScripts(scripts) {
+        return Promise.all(scripts.map(loadScript));
+    }
+
+    /**
+     * Initialize Algolia autocomplete
+     */
+    async function initAlgoliaAutoComplete() {
+        if (autocompleteInitialized) {
+            return;
+        }
+
+        autocompleteInitialized = true;
+
+        await loadScripts(algoliaConfig.autocompleteScripts);
+        await loadScript(algoliaConfig.autocompleteConfigScript);
+    }
+
+    /**
+     * Check if there are active filters in search state
+     */
+    function hasActiveFilters(state) {
+        if (!state) return false;
+
+        const refinementGroups = [
+            state.facetsRefinements,
+            state.disjunctiveFacetsRefinements,
+            state.hierarchicalFacetsRefinements,
+            state.numericRefinements,
+        ];
+
+        const hasRefinement = refinementGroups.some(group => {
+            if (!group) return false;
+
+            return Object.entries(group).some(([key, val]) => {
+                if (key.startsWith('visibility_catalog')) return false;
+                if (key.startsWith('visibility_search')) return false;
+
+                // Ignore rootPath refinement on category pages (it's not a user filter)
+                if (algoliaConfig.isCategoryPage && key === 'categories.level0' &&
+                    Array.isArray(val) && val.length === 1 && val[0] === algoliaConfig.request.path) return false;
+
+                if (val == null) return false;
+
+                if (Array.isArray(val)) return val.length > 0;
+
+                if (typeof val === 'object') {
+                    return Object.values(val).some(v => {
+                        if (Array.isArray(v)) return v.length > 0;
+                        return v != null;
+                    });
+                }
+
+                return true;
+            });
+        });
+
+        const hasTagFilters = state.tagRefinements?.length > 0;
+
+        return hasRefinement || hasTagFilters;
+    }
+
+    /**
+     * Initialize Instant Search
+     */
+    function initInstantSearch() {
+        // Build scripts array with conditional includes
+        const scriptsToLoad = [...algoliaConfig.instantsearchScripts];
+
+        // Add Dynamic Facets script if enabled (needed before hooks)
+        if (algoliaConfig.instant?.isDynamicFacetsEnabled && algoliaConfig.dynamicFacetsScript) {
+            scriptsToLoad.push(algoliaConfig.dynamicFacetsScript);
+        }
+
+        // Add GTM script if dataLayer exists (needed before first render)
+        if (window.dataLayer && algoliaConfig.gtmScript) {
+            scriptsToLoad.push(algoliaConfig.gtmScript);
+        }
+
+        loadScripts(scriptsToLoad).then(() => {
+            algolia.registerHook('beforeWidgetInitialization', function (allWidgetConfiguration, algoliaBundle) {
+                // Add insights parameters (clickAnalytics, enablePersonalization, userToken)
+                if (algoliaConfig.ccAnalytics?.enabled || algoliaConfig.personalization?.enabled) {
+                    if (!allWidgetConfiguration.configure) {
+                        allWidgetConfiguration.configure = {};
+                    }
+
+                    if (algoliaConfig.ccAnalytics?.enabled) {
+                        allWidgetConfiguration.configure.clickAnalytics = true;
+
+                        // Add analyticsTags to segment searches by context
+                        const analyticsTags = [];
+
+                        if (algoliaConfig.isCategoryPage && algoliaConfig.categoryId) {
+                            analyticsTags.push('category');
+                            analyticsTags.push(`category_${algoliaConfig.categoryId}`);
+                        } else if (algoliaConfig.isMarketplace && algoliaConfig.marketplaceId) {
+                            analyticsTags.push('mp_seller');
+                            analyticsTags.push(`mp_seller_${algoliaConfig.marketplaceId}`);
+                        } else if (algoliaConfig.isSearchPage) {
+                            analyticsTags.push('search');
+                        }
+
+                        if (analyticsTags.length > 0) {
+                            allWidgetConfiguration.configure.analyticsTags = analyticsTags;
+                        }
+                    }
+
+                    if (algoliaConfig.personalization?.enabled) {
+                        allWidgetConfiguration.configure.enablePersonalization = true;
+                    }
+
+                    // Add userToken if insights tracking is enabled
+                    if (window.algoliaInsights && typeof window.algoliaInsights.determineUserToken === 'function') {
+                        allWidgetConfiguration.configure.userToken = window.algoliaInsights.determineUserToken();
+                    }
+                }
+
+                // Add visual merchandising support
+                if (algoliaConfig.instant?.isVisualMerchEnabled && algoliaConfig.isCategoryPage && algoliaConfig.categoryId && algoliaConfig.instant?.categoryPageIdAttribute) {
+                    if (!allWidgetConfiguration.configure) {
+                        allWidgetConfiguration.configure = {};
+                    }
+                    allWidgetConfiguration.configure.filters = `${algoliaConfig.instant.categoryPageIdAttribute}:${algoliaConfig.categoryId}`;
+                }
+
+                // Remove the SearchBox widget if it exists
+                if (allWidgetConfiguration.searchBox) {
+                    delete allWidgetConfiguration.searchBox;
+                }
+
+                if (allWidgetConfiguration.custom) {
+                    const suggestions = allWidgetConfiguration.custom.find(w => "suggestions" in w);
+
+                    if (suggestions) {
+                        let isFirstRender = true;
+
+                        suggestions.render = (data) => {
+                            if (data.results.hits.length === 0) {
+                                // Only change layout on first render to avoid disruption
+                                if (isFirstRender) {
+                                    content = algoliaConfig.noResultsContent;
+
+                                    // Switch to 1-column layout for no results
+                                    document.body.classList.remove('page-layout-2columns-left');
+                                    document.body.classList.add('page-layout-1column');
+
+                                    // Hide Algolia search elements
+                                    document.getElementById('algolia-left-container').style.display = 'none';
+                                    document.getElementById('algolia-stats').style.display = 'none';
+                                    document.getElementById('algolia-sorts-container').style.display = 'none';
+                                    document.getElementById('algolia-main-container').style.display = 'none';
+                                    document.querySelector('#instant-empty-results-container').innerHTML = content;
+                                }
+                            } else {
+                                // Back to normal layout
+                                document.body.classList.remove('page-layout-1column');
+                                document.body.classList.add('page-layout-2columns-left');
+
+                                // Show Algolia search elements
+                                document.getElementById('algolia-left-container').style.display = '';
+                                document.getElementById('algolia-stats').style.display = '';
+                                document.getElementById('algolia-sorts-container').style.display = '';
+                                document.getElementById('algolia-main-container').style.display = '';
+                                document.querySelector('#instant-empty-results-container').innerHTML = '';
+                            }
+
+                            // Mark first render as done
+                            isFirstRender = false;
+                        }
+                    }
+                }
+
+                // Add a HitsPerPage widget with predefined options
+                allWidgetConfiguration.hitsPerPage = {
+                    container: '#algolia-hits-per-page',
+                    items: [{
+                        label: '40',
+                        value: 40,
+                        default: true
+                    },
+                    {
+                        label: '60',
+                        value: 60
+                    },
+                    {
+                        label: '80',
+                        value: 80
+                    },
+                    ]
+                };
+
+                // Customize the Hits widget if it exists
+                if (allWidgetConfiguration.hits) {
+                    const originalTransformItems = allWidgetConfiguration.hits.transformItems;
+
+                    allWidgetConfiguration.hits = {
+                        ...allWidgetConfiguration.hits,
+                        transformItems: function (items) {
+                            // Inject product ads from Mirakl into search results if data is loaded
+                            if (miraklLoaded && miraklProductAds.length > 0 && items.length > 0 && items[0].__position === 1) {
+                                const itemSkus = new Set(items.map(item => item.objectID || item.id));
+
+                                // First ad unit insertion
+                                let productAdUnit1 = miraklProductAds[0]?.slice(0, MIRAKL_PRODUCT_AD_UNIT_COUNT) || [];
+                                if (productAdUnit1.length > 0) {
+                                    productAdUnit1 = productAdUnit1.filter(productAd => !itemSkus.has(productAd.sku));
+                                    const itemsBefore1 = items.slice(0, MIRAKL_PRODUCT_AD_UNIT_1_POS);
+                                    const itemsAfter1 = items.slice(MIRAKL_PRODUCT_AD_UNIT_1_POS);
+                                    items = [...itemsBefore1, ...productAdUnit1, ...itemsAfter1];
+                                }
+
+                                // Second ad unit insertion
+                                let productAdUnit2 = miraklProductAds[1]?.slice(0, MIRAKL_PRODUCT_AD_UNIT_COUNT) || [];
+                                if (productAdUnit2.length > 0) {
+                                    productAdUnit2 = productAdUnit2.filter(productAd => !itemSkus.has(productAd.sku));
+                                    const itemsBefore2 = items.slice(0, MIRAKL_PRODUCT_AD_UNIT_2_POS);
+                                    const itemsAfter2 = items.slice(MIRAKL_PRODUCT_AD_UNIT_2_POS);
+                                    items = [...itemsBefore2, ...productAdUnit2, ...itemsAfter2];
+                                }
+                            }
+
+                            // Apply original transformation logic if defined
+                            if (originalTransformItems) {
+                                items = originalTransformItems(items);
+                            }
+
+                            return items.map(function (item) {
+                                // Normalize all URLs to a common format
+                                if (item.url) item.url = normalizeUrl(item.url);
+                                if (item.urlForInsights) item.urlForInsights = normalizeUrl(item.urlForInsights);
+                                if (item.image_url) item.image_url = normalizeUrl(item.image_url);
+                                if (item.thumbnail_url) item.thumbnail_url = normalizeUrl(item.thumbnail_url);
+
+                                // Image sizes
+                                item.image_width = algoliaConfig.image?.width || 265;
+                                item.image_height = algoliaConfig.image?.height || 265;
+
+                                // Use the first SKU if it's an array
+                                if (Array.isArray(item.sku)) {
+                                    item.sku = item.sku[0];
+                                }
+
+                                // Handle Mirakl ad position for analytics or UI
+                                if (item.ad_unit && item.ad_unit_position) {
+                                    if (item.ad_unit === 1) {
+                                        item.dataAdPosition = MIRAKL_PRODUCT_AD_UNIT_1_POS + item.ad_unit_position - 1;
+                                    } else if (item.ad_unit === 2) {
+                                        item.dataAdPosition = MIRAKL_PRODUCT_AD_UNIT_2_POS + item.ad_unit_position - 1;
+                                    }
+                                }
+
+                                // Data Source
+                                item.dataSource = {};
+                                if (item.sku) item.dataSource.productSku = item.sku;
+                                if (item.ad_id) item.dataSource.adId = item.ad_id;
+                                item.dataSource = JSON.stringify(item.dataSource);
+
+                                // Set stock status and label based on retif_stock_status (like ProductView::isInStock())
+                                if (item.retif_stock_status !== undefined && item.retif_stock_status !== null) {
+                                    const retifStockStatus = parseInt(item.retif_stock_status, 10);
+                                    const { OUT_OF_STOCK, DEFINITIVELY_OUT_OF_STOCK } = algoliaConfig.stockStatusConstants;
+
+                                    // Determine stock status class (in-stock / out-of-stock)
+                                    item.stockStatus = (retifStockStatus !== OUT_OF_STOCK && retifStockStatus !== DEFINITIVELY_OUT_OF_STOCK)
+                                        ? 'in-stock'
+                                        : 'out-of-stock';
+
+                                    // Determine stock label from translations
+                                    item.stockLabel = algoliaConfig.translations.stock[retifStockStatus] || '';
+
+                                    // Special case: Preorder with date formatting (status = 2)
+                                    if (item.is_preorder && item.date_preorder) {
+                                        item.stockLabel = algoliaConfig.translations.preorderFrom.replace('%1', formatDate(item.date_preorder));
+                                    }
+
+                                    // TODO: Remove this legacy fallback once all products are reindexed with integer retif_stock_status
+                                    if (!item.stockLabel && typeof item.retif_stock_status === 'string') {
+                                        item.stockLabel = item.retif_stock_status;
+                                    }
+                                } else {
+                                    // TODO: Remove this fallback once retif_stock_status is indexed in Algolia for all products (after full reindex)
+                                    item.stockStatus = item.in_stock ? 'in-stock' : 'out-of-stock';
+                                    item.stockLabel = item.in_stock ?
+                                        algoliaConfig.translations.inStock :
+                                        algoliaConfig.translations.outOfStock;
+
+                                    if (item.for_special_order) {
+                                        item.stockLabel = algoliaConfig.translations.onDemand;
+                                    }
+
+                                    // Preorder handling with date formatting
+                                    if (item.is_preorder && item.date_preorder) {
+                                        item.stockLabel = algoliaConfig.translations.preorderFrom.replace('%1', formatDate(item.date_preorder));
+                                    }
+
+                                    if (item.pickup_only) {
+                                        item.stockLabel = algoliaConfig.translations.pickupOnly;
+                                    }
+                                }
+
+                                // Configure add to cart behavior
+                                item.addToCart = item.addToCart || {};
+                                item.addToCart.show = item.in_stock && item.type_id !== 'grouped' && item.type_id !== 'configurable' && !item.pickup_only;
+                                item.addToCart.action = algoliaConfig.instant.addToCartParams.action + 'uenc/' + item.addToCart.uenc + '/product/' + item.objectID + '/';
+
+                                // Display grouping label if product is grouped/configurable
+                                item.isGroupedOrConfigurable = false;
+                                item.groupedLabel = null;
+
+                                if (item.type_id === 'grouped' && item.children_count) {
+                                    item.groupedLabel = item.group_type === 'variants' ?
+                                        algoliaConfig.translations.availableInVersions :
+                                        algoliaConfig.translations.groupOfProducts;
+                                    item.groupedLabel = item.groupedLabel.replace('%1', item.children_count);
+                                    item.isGroupedOrConfigurable = true;
+                                }
+
+                                if (item.type_id === 'configurable' && item.children_count) {
+                                    item.groupedLabel = algoliaConfig.translations.optionsAvailable.replace('%1', item.children_count);
+                                    item.isGroupedOrConfigurable = true;
+                                }
+
+                                // Quantity
+                                item.quantity = {
+                                    available: item.quantity?.available,
+                                    increment: item.quantity?.increment,
+                                    min: item.quantity?.min,
+                                    max: item.quantity?.max,
+                                    isDecimal: item.quantity?.isDecimal
+                                };
+
+                                item.quantity.maxLength = String(item.quantity.max).length;
+
+                                // Price
+                                const currency = algoliaConfig.currencyCode || 'EUR';
+                                const customerGroupId = algoliaConfig.customerGroupId;
+                                const groupPrices = item.price[currency]?.groupPrices || {};
+                                const taxRateMultiplier = item.price[currency]?.taxRateMultiplier || 1.2;
+
+                                // Check if there's a group price for current customer
+                                let finalPrice = item.price[currency]?.finalPrice;
+                                let finalPriceInclTaxes = item.price[currency]?.finalPriceInclTaxes;
+                                let hasGroupPrice = false;
+
+                                if (groupPrices[customerGroupId] !== undefined) {
+                                    const groupPrice = groupPrices[customerGroupId];
+                                    // Only use group price if it's lower than the current final price
+                                    if (groupPrice < finalPrice) {
+                                        finalPrice = groupPrice;
+                                        // Calculate price with taxes using the actual tax rate from Algolia
+                                        finalPriceInclTaxes = groupPrice * taxRateMultiplier;
+                                        hasGroupPrice = true;
+                                    }
+                                }
+
+                                item.price = {
+                                    ...item.price,
+                                    finalPrice: finalPrice,
+                                    finalPriceInclTaxes: finalPriceInclTaxes,
+                                    regularPrice: item.price[currency]?.regularPrice,
+                                    regularPriceInclTaxes: item.price[currency]?.regularPriceInclTaxes,
+                                    originalPrice: item.price[currency]?.originalPrice,
+                                    originalPriceInclTaxes: item.price[currency]?.originalPriceInclTaxes,
+                                    originalSalesUnit: item.price[currency]?.originalSalesUnit,
+                                    salesUnit: item.price[currency]?.salesUnit,
+                                    finalPriceWithPrime: hasGroupPrice ? null : item.price[currency]?.finalPriceWithPrime,
+                                    finalPriceWithPrimeInclTaxes: hasGroupPrice ? null : item.price[currency]?.finalPriceWithPrimeInclTaxes,
+                                    weeeTax: item.price[currency]?.weeeTax,
+                                    weeeTaxInclTaxes: item.price[currency]?.weeeTaxInclTaxes,
+                                    showLabelTheUnit: item.price[currency]?.showLabelTheUnit ?? false,
+                                    showSalesUnitWithPrice: item.price[currency]?.showSalesUnitWithPrice ?? false,
+                                    showSalesUnitWithPriceWithQtyIncrement: item.price[currency]?.showSalesUnitWithPriceWithQtyIncrement ?? false,
+                                    showSalesUnitWithoutPrice: item.price[currency]?.showSalesUnitWithoutPrice ?? false,
+                                    showRetifPrimePrice: !hasGroupPrice && item.shipped_by_rank != null && item.shipped_by_rank != 2 && item.price[currency]?.finalPriceWithPrime ? true : false,
+                                    hasGroupPrice: hasGroupPrice,
+                                };
+
+                                item.price.showSalesUnitWithoutPrice = item.price.showSalesUnitWithPrice ? false : item.price.showSalesUnitWithoutPrice;
+                                item.price.isFinalPriceLessThanRegular = item.price.regularPrice > item.price.finalPrice;
+
+                                // Calculate discount percentages (with fallback if not provided by Algolia)
+                                if (item.price.isFinalPriceLessThanRegular) {
+                                    // If group price was applied, always recalculate discount percentage
+                                    if (hasGroupPrice) {
+                                        item.price.discountPercent = Math.round((item.price.regularPrice - item.price.finalPrice) / item.price.regularPrice * 1000) / 10;
+                                        item.price.discountPercentInclTax = Math.round((item.price.regularPriceInclTaxes - item.price.finalPriceInclTaxes) / item.price.regularPriceInclTaxes * 1000) / 10;
+                                    } else {
+                                        // Use Algolia data if available, otherwise calculate
+                                        item.price.discountPercent = item.price[currency]?.discountPercent ??
+                                            Math.round((item.price.regularPrice - item.price.finalPrice) / item.price.regularPrice * 1000) / 10;
+
+                                        item.price.discountPercentInclTax = item.price[currency]?.discountPercentInclTax ??
+                                            Math.round((item.price.regularPriceInclTaxes - item.price.finalPriceInclTaxes) / item.price.regularPriceInclTaxes * 1000) / 10;
+                                    }
+                                } else {
+                                    item.price.discountPercent = 0;
+                                    item.price.discountPercentInclTax = 0;
+                                }
+
+                                // Format prices for display
+                                item.price.formatted = {
+                                    finalPrice: hyva.formatPrice(item.price.finalPrice),
+                                    finalPriceInclTaxes: hyva.formatPrice(item.price.finalPriceInclTaxes),
+                                    regularPrice: hyva.formatPrice(item.price.regularPrice),
+                                    regularPriceInclTaxes: hyva.formatPrice(item.price.regularPriceInclTaxes),
+                                    originalPrice: hyva.formatPrice(item.price.originalPrice),
+                                    originalPriceInclTaxes: hyva.formatPrice(item.price.originalPriceInclTaxes),
+                                    finalPriceWithPrime: hyva.formatPrice(item.price.finalPriceWithPrime),
+                                    finalPriceWithPrimeInclTaxes: hyva.formatPrice(item.price.finalPriceWithPrimeInclTaxes)
+                                };
+
+                                // Generate labels for pricing display
+                                item.price.labels = {
+                                    showSalesUnitWithPrice: algoliaConfig.translations.soldByAtUnit.replace('%1', item.price.salesUnit).replace('%2', item.price.formatted.originalPrice),
+                                    showSalesUnitWithPriceInclTaxes: algoliaConfig.translations.soldByAtUnit.replace('%1', item.price.salesUnit).replace('%2', item.price.formatted.originalPriceInclTaxes),
+                                    showSalesUnitWithPriceWithQtyIncrement: algoliaConfig.translations.soldByAtUnit.replaceAll('%1', item.quantity.increment).replace('%2', item.price.formatted.originalPrice),
+                                    showSalesUnitWithPriceWithQtyIncrementInclTaxes: algoliaConfig.translations.soldByAtUnit.replaceAll('%1', item.quantity.increment).replace('%2', item.price.formatted.originalPriceInclTaxes),
+                                    showSalesUnitWithoutPrice: algoliaConfig.translations.soldBy.replace('%1', item.price.originalSalesUnit),
+                                    weeeTax: algoliaConfig.translations.includingWeeeTax.replace('%1', item.price.weeeTax),
+                                    weeeTaxInclTaxes: algoliaConfig.translations.plusWeeeTax.replace('%1', item.price.weeeTaxInclTaxes),
+                                };
+
+                                item.price.labels.prime = {
+                                    showSalesUnitWithPrice: algoliaConfig.translations.soldByAtUnit.replace('%1', item.price.salesUnit).replace('%2', hyva.formatPrice(item.price.finalPriceWithPrime / item.price.salesUnit)),
+                                    showSalesUnitWithPriceInclTaxes: algoliaConfig.translations.soldByAtUnit.replace('%1', item.price.salesUnit).replace('%2', hyva.formatPrice(item.price.finalPriceWithPrimeInclTaxes / item.price.salesUnit)),
+                                    showSalesUnitWithPriceWithQtyIncrement: algoliaConfig.translations.soldByAtUnit.replaceAll('%1', item.quantity.increment).replace('%2', hyva.formatPrice(item.price.finalPriceWithPrime / item.price.salesUnit)),
+                                    showSalesUnitWithPriceWithQtyIncrementInclTaxes: algoliaConfig.translations.soldByAtUnit.replaceAll('%1', item.quantity.increment).replace('%2', hyva.formatPrice(item.price.finalPriceWithPrimeInclTaxes / item.price.salesUnit)),
+                                    showSalesUnitWithoutPrice: algoliaConfig.translations.soldBy.replace('%1', item.price.originalSalesUnit),
+                                    weeeTax: algoliaConfig.translations.includingWeeeTax.replace('%1', item.price.weeeTax),
+                                    weeeTaxInclTaxes: algoliaConfig.translations.plusWeeeTax.replace('%1', item.price.weeeTaxInclTaxes),
+                                }
+
+                                // Store group prices data for DOM update when group_id arrives late
+                                item.groupPricesData = JSON.stringify({
+                                    groupPrices: groupPrices,
+                                    finalPrice: item.price.finalPrice,
+                                    taxRate: taxRateMultiplier,
+                                    sku: item.sku
+                                });
+
+                                // Rating / Reviews
+                                item.reviewUrl = item.url ? `${item.url}#customer-review-list` : '/';
+                                item.reviewCountLabel = null;
+
+                                if (item.review_count === 1) {
+                                    item.reviewCountLabel = algoliaConfig.translations.singleReview.replace('%1', item.review_count);
+                                }
+                                if (item.review_count > 1) {
+                                    item.reviewCountLabel = algoliaConfig.translations.multipleReviews.replace('%1', item.review_count);
+                                }
+
+                                // More
+                                item.showAddToWishlist = false;
+                                item.showAddToCompare = false;
+
+                                // Alpine
+                                item.alpineData = JSON.stringify({
+                                    id: item.objectID,
+                                    sku: item.sku,
+                                    name: item.name,
+                                    min: item.quantity.min,
+                                    availableQty: item.quantity.available,
+                                    forSpecialOrder: item.for_special_order !== undefined
+                                        ? item.for_special_order
+                                        : (parseInt(item.retif_stock_status, 10) === algoliaConfig.stockStatusConstants.SPECIAL_ORDER)
+                                });
+
+                                return item;
+                            })
+                        }
+                    };
+                }
+
+                // Customize RangeSlider widget using connector
+                if (allWidgetConfiguration.rangeSlider) {
+                    // Utility function to update the visual "track" between the two range handles
+                    const updateRangeTrack = (minVal, maxVal, rangeTrack, rangeMin, rangeMax) => {
+                        if (!rangeTrack) return;
+
+                        const total = rangeMax - rangeMin;
+                        const fromLeftPercent = ((minVal - rangeMin) / total) * 100;
+                        const fromRightPercent = ((rangeMax - maxVal) / total) * 100;
+
+                        rangeTrack.style.left = `${fromLeftPercent}%`;
+                        rangeTrack.style.right = `${fromRightPercent}%`;
+                        rangeTrack.style.width = 'auto';
+                    };
+
+                    // Main render function used by the connector
+                    const renderRangeSlider = (renderOptions, isFirstRender) => {
+                        const {
+                            start, // Current refined values [min, max]
+                            range, // Full available range { min, max }
+                            refine, // Function to trigger refinement
+                            widgetParams // Additional widget params (container, etc.)
+                        } = renderOptions;
+
+                        const container = widgetParams.container;
+                        const attribute = widgetParams.attribute;
+
+                        // Save min and max in data attributes for later use
+                        container.dataset.rangeMin = range.min;
+                        container.dataset.rangeMax = range.max;
+
+                        // First render: build the DOM elements
+                        if (isFirstRender) {
+                            container.innerHTML = `
+                                <div class="retif-range-slider">
+                                    <div class="relative flex items-center justify-between gap-0.5 mb-6">
+                                        <div class="relative w-full">
+                                            <input type="number" value="${range.min}" min="${range.min}" max="${range.max}" class="min-input w-full px-3 py-2 text-sm text-center bg-white border border-gray-200 rounded" />
+                                            ${attribute.includes('price') ? `<div class="absolute -translate-y-1/2 top-1/2 right-2">${algoliaConfig.currencySymbol || '€'}</div>` : ''}
+                                        </div>
+                                        <div class="relative w-full">
+                                            <input type="number" value="${range.max}" min="${range.min}" max="${range.max}" class="max-input w-full px-3 py-2 text-sm text-center bg-white border border-gray-200 rounded" />
+                                            ${attribute.includes('price') ? `<div class="absolute -translate-y-1/2 top-1/2 right-2">${algoliaConfig.currencySymbol || '€'}</div>` : ''}
+                                        </div>
+                                    </div>
+                                    <div class="relative h-2 flex items-center">
+                                        <input type="range" value="${range.min}" min="${range.min}" max="${range.max}" class="min-range" />
+                                        <input type="range" value="${range.max}" min="${range.min}" max="${range.max}" class="max-range" />
+                                        <div class="absolute top-0 left-0 right-0 h-full bg-white rounded-md pointer-events-none"></div>
+                                        <div class="range-track absolute top-0 left-0 right-0 h-full bg-red rounded-md pointer-events-none"></div>
+                                    </div>
+                                </div>
+                            `;
+
+                            // Function to refine the values
+                            const updateWidget = (min, max) => {
+                                if (min == 0 && max == container.dataset.rangeMax) {
+                                    refine([]);
+                                } else {
+                                    refine([Number(min), Number(max)]);
+                                }
+                            }
+
+                            // Cache DOM references to avoid repeated queries
+                            container._domRefs = {
+                                minInput: container.querySelector('.min-input'),
+                                maxInput: container.querySelector('.max-input'),
+                                minRange: container.querySelector('.min-range'),
+                                maxRange: container.querySelector('.max-range'),
+                                rangeTrack: container.querySelector('.range-track')
+                            };
+
+                            const { minInput, maxInput, minRange, maxRange, rangeTrack } = container._domRefs;
+
+                            // Bind events for inputs and sliders
+                            minInput.addEventListener('change', () => {
+                                updateWidget(minInput.value, maxInput.value);
+                            });
+                            maxInput.addEventListener('change', () => {
+                                updateWidget(minInput.value, maxInput.value);
+                            });
+                            minRange.addEventListener('change', () => {
+                                updateWidget(minInput.value, maxInput.value);
+                            });
+                            maxRange.addEventListener('change', () => {
+                                updateWidget(minInput.value, maxInput.value);
+                            });
+
+                            // Keep visual track and inputs in sync
+                            minRange.addEventListener('input', () => {
+                                if (Number(minRange.value) > Number(maxRange.value)) {
+                                    minRange.value = maxRange.value;
+                                }
+                                minInput.value = minRange.value;
+                                updateRangeTrack(minRange.value, maxRange.value, rangeTrack, container.dataset.rangeMin, container.dataset.rangeMax);
+                            });
+                            maxRange.addEventListener('input', () => {
+                                if (Number(maxRange.value) < Number(minRange.value)) {
+                                    maxRange.value = minRange.value;
+                                }
+                                maxInput.value = maxRange.value;
+                                updateRangeTrack(minRange.value, maxRange.value, rangeTrack, container.dataset.rangeMin, container.dataset.rangeMax);
+                            });
+                        }
+
+                        // Use cached DOM references instead of querying again
+                        const { minInput, maxInput, minRange, maxRange, rangeTrack } = container._domRefs;
+
+                        // Set min/max limits and values based on current state
+                        minInput.min = range.min;
+                        minInput.max = range.max;
+                        minInput.value = Number.isFinite(start[0]) ? start[0] : range.min;
+
+                        maxInput.min = range.min;
+                        maxInput.max = range.max;
+                        maxInput.value = Number.isFinite(start[1]) ? start[1] : range.max;
+
+                        minRange.min = range.min;
+                        minRange.max = range.max;
+                        minRange.value = Number.isFinite(start[0]) ? start[0] : range.min;
+
+                        maxRange.min = range.min;
+                        maxRange.max = range.max;
+                        maxRange.value = Number.isFinite(start[1]) ? start[1] : range.max;
+
+                        // Update the visual track
+                        updateRangeTrack(minRange.value, maxRange.value, rangeTrack, container.dataset.rangeMin, container.dataset.rangeMax);
+                    };
+
+                    // Create the custom range slider widget with the render function
+                    const customRangeSlider = algoliaBundle.instantsearch.connectors.connectRange(renderRangeSlider);
+
+                    // Loop through each widget config
+                    allWidgetConfiguration.rangeSlider.forEach(widget => {
+                        // Add panel options to hide widget when all values are the same
+                        widget.panelOptions = {
+                            ...widget.panelOptions,
+                            hidden: function (options) {
+                                const stats = options.results?.facets_stats?.[widget.attribute];
+                                return !stats || stats.min === stats.max;
+                            }
+                        };
+
+                        // Wrap the custom range slider in a panel
+                        const customRangeSliderInPanel = algoliaBundle.instantsearch.widgets.panel(widget.panelOptions)(customRangeSlider);
+
+                        // Create instantiated widget
+                        const instantiatedWidget = customRangeSliderInPanel({
+                            ...widget
+                        });
+
+                        // Store attribute metadata for dynamic facets matching
+                        instantiatedWidget.attribute = widget.attribute;
+                        instantiatedWidget.container = widget.container;
+
+                        // Push it into the custom widgets array
+                        allWidgetConfiguration.custom.push(instantiatedWidget);
+                    });
+
+                    // Remove original rangeSlider config to avoid re-processing
+                    delete allWidgetConfiguration.rangeSlider;
+                }
+
+                // Customize Pagination widget using connector
+                if (allWidgetConfiguration.pagination) {
+                    // Define the render function for the custom pagination
+                    const renderPagination = (renderOptions, isFirstRender) => {
+                        const {
+                            pages,
+                            currentRefinement,
+                            nbPages,
+                            isFirstPage,
+                            isLastPage,
+                            refine,
+                            createURL,
+                            widgetParams
+                        } = renderOptions;
+                        const container = widgetParams.container;
+                        const maxPages = nbPages;
+                        const windowSize = 5;
+                        const halfSize = Math.floor(windowSize / 2);
+                        const pagesToShow = [];
+
+                        let start = currentRefinement - halfSize;
+                        let end = currentRefinement + halfSize;
+
+                        if (start < 0) {
+                            start = 0;
+                            end = Math.min(windowSize - 1, maxPages - 1);
+                        }
+
+                        if (end > maxPages - 1) {
+                            end = maxPages - 1;
+                            start = Math.max(0, end - (windowSize - 1));
+                        }
+
+                        for (let i = start; i <= end; i++) {
+                            pagesToShow.push(i);
+                        }
+
+                        // Generate custom pagination HTML
+                        container.innerHTML = `
+                            <ul class="relative z-0 inline-flex my-3 text-center items pages-items">
+                                ${!isFirstPage ? `
+                                <li class="item">
+                                    <a
+                                        href="${createURL(Math.max(0, currentRefinement - 1))}"
+                                        data-value="${Math.max(0, currentRefinement - 1)}"
+                                        class="page"
+                                    >
+                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 133.09 76.94" class="transform rotate-90 fill-current !m-0" width="15" height="8"><polygon points="133.09 10.39 122.7 0 66.54 56.16 10.39 0 0 10.39 66.54 76.94 133.09 10.39"></polygon></svg>
+                                    </a>
+                                </li>
+                                ` : ''
+                            }
+
+                                ${start > 0 ? `
+                                <li class="item" :class="{ 'hidden' : Alpine.store('device').isDevice('mobile') }">
+                                    <a
+                                        href="${createURL(0)}"
+                                        data-value="0"
+                                        class="page"
+                                    >
+                                        1
+                                    </a>
+                                </li>
+                                ` : ''
+                            }
+
+                                ${start > 1 ? `
+                                <li class="item" :class="{ 'hidden' : Alpine.store('device').isDevice('mobile') }">
+                                    <a
+                                        href="${createURL(Math.max(0, Math.min(start - 1, maxPages - 1)))}"
+                                        data-value="${Math.max(0, Math.min(start - 1, maxPages - 1))}"
+                                        class="page"
+                                    >
+                                        ...
+                                    </a>
+                                </li>
+                                ` : ''
+                            }
+
+                                ${pagesToShow.map(page => `
+                                <li class="item ${currentRefinement === page ? 'current' : ''}">
+                                    <a
+                                        href="${createURL(page)}"
+                                        data-value="${page}"
+                                        class="page"
+                                    >
+                                        ${page + 1}
+                                    </a>
+                                </li>
+                                `).join('')
+                            }
+
+                                ${end < maxPages - 2 ? `
+                                <li class="item" :class="{ 'hidden' : Alpine.store('device').isDevice('mobile') }">
+                                    <a
+                                        href="${createURL(Math.max(0, Math.min(end + 1, maxPages - 1)))}"
+                                        data-value="${Math.max(0, Math.min(end + 1, maxPages - 1))}"
+                                        class="page"
+                                    >
+                                        ...
+                                    </a>
+                                </li>
+                                ` : ''
+                            }
+
+                                ${end < maxPages - 1 ? `
+                                <li class="item" :class="{ 'hidden' : Alpine.store('device').isDevice('mobile') }">
+                                    <a
+                                        href="${createURL(Math.max(0, maxPages - 1))}"
+                                        data-value="${Math.max(0, maxPages - 1)}"
+                                        class="page"
+                                    >
+                                        ${maxPages}
+                                    </a>
+                                </li>
+                                ` : ''
+                            }
+
+                                ${!isLastPage ? `
+                                <li class="item">
+                                    <a
+                                        href="${createURL(Math.min(maxPages - 1, currentRefinement + 1))}"
+                                        data-value="${Math.min(maxPages - 1, currentRefinement + 1)}"
+                                        class="page"
+                                    >
+                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 133.09 76.94" class="transform -rotate-90 fill-current !m-0" width="15" height="8"><polygon points="133.09 10.39 122.7 0 66.54 56.16 10.39 0 0 10.39 66.54 76.94 133.09 10.39"></polygon></svg>
+                                    </a>
+                                </li>
+                                `: ''
+                            }
+                            </ul>
+                        `;
+
+                        // Add click event to refine pagination
+                        [...container.querySelectorAll('a')].forEach(element => {
+                            element.addEventListener('click', event => {
+                                event.preventDefault();
+
+                                const pageValue = parseInt(event.currentTarget.dataset.value);
+                                refine(pageValue);
+
+                                // Scroll to top
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                            });
+                        });
+
+                        const updateSEOLinks = () => {
+                            if (maxPages === 0) return;
+
+                            // Update canonical link
+                            const canonicalLinkDom = document.querySelector('link[rel="canonical"]');
+                            if (canonicalLinkDom) {
+                                const newUrl = createURL(currentRefinement);
+                                canonicalLinkDom.setAttribute('href', newUrl);
+                            }
+
+                            // Update prev link
+                            let prevLinkDom = document.querySelector('link[rel="prev"]');
+                            if (currentRefinement > 0) {
+                                const prevUrl = createURL(currentRefinement - 1);
+                                if (prevLinkDom) {
+                                    prevLinkDom.setAttribute('href', prevUrl);
+                                } else {
+                                    prevLinkDom = document.createElement('link');
+                                    prevLinkDom.setAttribute('rel', 'prev');
+                                    prevLinkDom.setAttribute('href', prevUrl);
+                                    document.head.appendChild(prevLinkDom);
+                                }
+                            } else if (prevLinkDom) {
+                                prevLinkDom.remove();
+                            }
+
+                            // Update next link
+                            let nextLinkDom = document.querySelector('link[rel="next"]');
+                            if (currentRefinement < maxPages - 1) {
+                                const nextUrl = createURL(currentRefinement + 1);
+                                if (nextLinkDom) {
+                                    nextLinkDom.setAttribute('href', nextUrl);
+                                } else {
+                                    nextLinkDom = document.createElement('link');
+                                    nextLinkDom.setAttribute('rel', 'next');
+                                    nextLinkDom.setAttribute('href', nextUrl);
+                                    document.head.appendChild(nextLinkDom);
+                                }
+                            } else if (nextLinkDom) {
+                                nextLinkDom.remove();
+                            }
+                        };
+
+                        updateSEOLinks();
+                    };
+
+                    // Create custom pagination widget using connector
+                    const customPagination = algoliaBundle.instantsearch.connectors.connectPagination(renderPagination);
+
+                    // Add custom pagination widget to the configuration
+                    allWidgetConfiguration.custom.push(customPagination({
+                        container: document.querySelector('#instant-search-pagination-container')
+                    }));
+
+                    // Remove default pagination configuration to avoid duplication
+                    delete allWidgetConfiguration.pagination;
+                }
+
+                // Customize rating_range refinement list
+                if (allWidgetConfiguration.refinementList) {
+                    allWidgetConfiguration.refinementList.forEach((refinement, index) => {
+                        // Hide mp_seller_id refinementList widget
+                        if (refinement.attribute === 'mp_seller_id') {
+                            allWidgetConfiguration.refinementList[index] = {
+                                ...refinement,
+                                panelOptions: {
+                                    ...refinement.panelOptions,
+                                    hidden: function () {
+                                        return true; // Always hide this widget
+                                    }
+                                }
+                            };
+                        } else if (refinement.attribute === 'shipped_by' && algoliaConfig.isMarketplace) {
+                            // Hide shipped_by refinementList widget on marketplace pages
+                            allWidgetConfiguration.refinementList[index] = {
+                                ...refinement,
+                                panelOptions: {
+                                    ...refinement.panelOptions,
+                                    hidden: function () {
+                                        return true; // Hide on marketplace pages
+                                    }
+                                }
+                            };
+                        } else if (refinement.attribute === 'rating_range') {
+                            // Override refinement list configuration for rating_range
+                            allWidgetConfiguration.refinementList[index] = {
+                                ...refinement,
+                                sortBy: ['name:desc'],
+                                templates: {
+                                    item: document.getElementById('instant-rating-template').innerHTML
+                                },
+                                // Filter out 0-value ratings and add metadata
+                                transformItems: (items) => {
+                                    return items
+                                        .filter(item => item.value > 0)
+                                        .map(item => {
+                                            item.showLabelAndUp = item.value != 5;
+                                            return item;
+                                        });
+                                },
+                                // Hide panel if only 1 facet exists
+                                panelOptions: {
+                                    ...refinement.panelOptions,
+                                    templates: {
+                                        header: `<div class="name">${algoliaConfig.translations.productRating}</div>`
+                                    },
+                                    hidden: function (options) {
+                                        if (!options.results) return true;
+
+                                        // Search in both facets and disjunctiveFacets (disjunctive is used when facet is refined)
+                                        const facet = options.results.facets?.find(f => f.name === refinement.attribute);
+                                        if (!facet) return true;
+
+                                        const facetDataLength = Object.entries(facet.data || {}).length;
+
+                                        // Check min_options requirement
+                                        const minOptions = getFacetMinOptions(refinement.attribute);
+                                        if (minOptions > 0 && facetDataLength < minOptions) {
+                                            return true;
+                                        }
+
+                                        return facetDataLength <= 1;
+                                    }
+                                }
+                            };
+                        } else {
+                            const originalTransformItems = refinement.transformItems || (items => items);
+                            const originalPanelOptions = refinement.panelOptions || {};
+                            const originalHidden = originalPanelOptions.hidden;
+
+                            // Custom sortBy only for specific attributes
+                            let customSortBy = {};
+                            if (refinement.attribute === 'shipped_by') {
+                                customSortBy = {
+                                    sortBy: (a, b) => {
+                                        const shippedByOrder = {
+                                            'RETIF': 0,
+                                            'Nos fournisseurs': 1,
+                                            'Our suppliers': 1,
+                                            'Onze leveranciers': 1,
+                                            'Nuestros proveedores': 1,
+                                            'I nostri fornitori': 1,
+                                            'Unsere Anbieter': 1,
+                                            'Nos vendeurs Partenaires': 2,
+                                            'Our partner sellers': 2,
+                                            'Nuestros vendedores asociados': 2,
+                                            'I nostri partner fornitori': 2,
+                                            'Unsere Verkäufer Partner': 2
+                                        };
+                                        const valueA = shippedByOrder[a.name] ?? 999;
+                                        const valueB = shippedByOrder[b.name] ?? 999;
+                                        return valueA - valueB;
+                                    }
+                                };
+                            } else if (refinement.attribute === 'retif_stock_status') {
+                                customSortBy = {
+                                    sortBy: (a, b) => {
+                                        const valueA = parseInt(a.value, 10);
+                                        const valueB = parseInt(b.value, 10);
+                                        return valueA - valueB;
+                                    }
+                                };
+                            } else if (refinement.attribute === 'tranche_remise') {
+                                customSortBy = {
+                                    sortBy: (a, b) => {
+                                        const valueA = parseInt(a.value, 10);
+                                        const valueB = parseInt(b.value, 10);
+                                        return valueA - valueB;
+                                    }
+                                };
+                            }
+
+                            allWidgetConfiguration.refinementList[index] = {
+                                ...refinement,
+                                showMore: algoliaConfig.attributesWithShowMore?.includes(refinement.attribute),
+                                showMoreLimit: 100,
+                                ...customSortBy,
+                                transformItems: (items) => {
+                                    items = originalTransformItems(items);
+
+                                    let hasYes = false;
+
+                                    items = items.map(item => {
+                                        const labelLower = item.label.toLowerCase();
+                                        let translatedLabel = item.label;
+
+                                        if (labelLower === 'oui' || labelLower === 'yes') {
+                                            translatedLabel = algoliaConfig.translations.yes;
+                                            hasYes = true;
+                                        } else if (labelLower === 'non' || labelLower === 'no') {
+                                            translatedLabel = algoliaConfig.translations.no;
+                                        } else if (refinement.attribute === 'retif_stock_status') {
+                                            // Handle retif_stock_status: convert integer value to translated label
+                                            const retifStockStatus = parseInt(item.value, 10);
+                                            translatedLabel = algoliaConfig.translations.stock[retifStockStatus] || item.label;
+                                        } else if (refinement.attribute === 'tranche_remise') {
+                                            // Handle tranche_remise: convert option ID to translated label
+                                            const trancheRemiseId = parseInt(item.value, 10);
+                                            translatedLabel = algoliaConfig.translations.trancheRemise[trancheRemiseId] || item.label;
+                                        } else if (refinement.attribute === 'shipped_by') {
+                                            // Handle shipped_by: use translations from config
+                                            translatedLabel = algoliaConfig.translations.shippedBy[item.label] || item.label;
+                                        }
+
+                                        return {
+                                            ...item,
+                                            label: translatedLabel
+                                        };
+                                    });
+
+                                    // Filter to show only "Yes" values if present, except for some attributes
+                                    if (hasYes && !algoliaConfig.attributesWithLabelNo?.includes(refinement.attribute)) {
+                                        items = items.filter(item => item.label === algoliaConfig.translations.yes);
+                                    }
+
+                                    return items;
+                                },
+                                templates: {
+                                    ...refinement.templates,
+                                    showMoreText(data) {
+                                        return data.isShowingMore ? algoliaConfig.translations.showLess : algoliaConfig.translations.showMore
+                                    }
+                                },
+                                panelOptions: {
+                                    ...originalPanelOptions,
+                                    hidden: function (options) {
+                                        // Check original hidden condition first
+                                        if (originalHidden && originalHidden(options)) {
+                                            return true;
+                                        }
+
+                                        if (!options.results) return true;
+
+                                        // Search in both facets and disjunctiveFacets (disjunctive is used when facet is refined)
+                                        const facet = options.results.facets?.find(f => f.name === refinement.attribute)
+                                            || options.results.disjunctiveFacets?.find(f => f.name === refinement.attribute);
+                                        if (!facet) return true;
+
+                                        const facetDataLength = Object.entries(facet.data || {}).length;
+
+                                        // Check min_options requirement
+                                        const minOptions = getFacetMinOptions(refinement.attribute);
+                                        if (minOptions > 0 && facetDataLength < minOptions) {
+                                            return true;
+                                        }
+
+                                        return false;
+                                    }
+                                }
+                            };
+                        }
+                    });
+                }
+
+                // Customize currentRefinements widget
+                if (allWidgetConfiguration.currentRefinements) {
+                    const originalTransformItems = allWidgetConfiguration.currentRefinements.transformItems;
+
+                    // Override the currentRefinements configuration
+                    allWidgetConfiguration.currentRefinements = {
+                        ...allWidgetConfiguration.currentRefinements,
+                        transformItems: function (items) {
+                            // Apply original transformItems if defined
+                            if (originalTransformItems) {
+                                items = originalTransformItems(items);
+                            }
+
+                            // Transform numeric range filters into a single label with min-max
+                            items = items.map(item => {
+                                const numericRefinements = item.refinements.filter(
+                                    ref => ref.operator === '>=' || ref.operator === '<='
+                                );
+
+                                if (numericRefinements.length > 0) {
+                                    const minRef = numericRefinements.find(ref => ref.operator === '>=');
+                                    const maxRef = numericRefinements.find(ref => ref.operator === '<=');
+
+                                    if (minRef && maxRef) {
+                                        const originalRefine = item.refine;
+
+                                        item = {
+                                            ...item,
+                                            refinements: [{
+                                                ...minRef || maxRef,
+                                                label: `${minRef?.label} - ${maxRef?.label}`,
+                                            }],
+                                            refine: () => {
+                                                // When removing this filter, remove both min and max refinements
+                                                numericRefinements.forEach(ref => originalRefine(ref));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                return item;
+                            });
+
+                            // Filter out rootPath refinement on category pages
+                            if (algoliaConfig.isCategoryPage && algoliaConfig.request.path) {
+                                items = items.filter(item => {
+                                    if (item.attribute === 'categories.level0') {
+                                        return !item.refinements.some(refinement =>
+                                            refinement.value === algoliaConfig.request.path
+                                        );
+                                    }
+                                    return true;
+                                });
+                            }
+
+                            items = items.filter(item => {
+                                // Hide marketplace seller refinement completely
+                                if (item.attribute === 'mp_seller_id') {
+                                    return false;
+                                }
+                                // Hide shipped_by on marketplace pages
+                                if (item.attribute === 'shipped_by' && algoliaConfig.isMarketplace) {
+                                    return false;
+                                }
+                                return true;
+                            });
+
+                            // Special case: override the display for rating_range, retif_stock_status and tranche_remise
+                            return items.map(function (item) {
+                                if (item.attribute === 'rating_range') {
+                                    item.refinements.map(refinement => {
+                                        refinement.label = `${refinement.value} / 5 ${refinement.value < 5 ? algoliaConfig.translations.andUp : ''}`;
+                                    });
+                                } else if (item.attribute === 'retif_stock_status') {
+                                    item.refinements.map(refinement => {
+                                        const retifStockStatus = parseInt(refinement.value, 10);
+                                        refinement.label = algoliaConfig.translations.stock[retifStockStatus] || refinement.label;
+                                    });
+                                } else if (item.attribute === 'tranche_remise') {
+                                    item.refinements.map(refinement => {
+                                        const trancheRemiseId = parseInt(refinement.value, 10);
+                                        refinement.label = algoliaConfig.translations.trancheRemise[trancheRemiseId] || refinement.label;
+                                    });
+                                }
+                                return item;
+                            });
+                        }
+                    }
+                }
+
+                // Customize clearRefinements widget to exclude marketplace filter
+                if (allWidgetConfiguration.clearRefinements) {
+                    const originalIncludedAttributes = allWidgetConfiguration.clearRefinements.includedAttributes || [];
+
+                    if (originalIncludedAttributes.length > 0) {
+                        // If includedAttributes exists, remove mp_seller_id from it
+                        allWidgetConfiguration.clearRefinements = {
+                            ...allWidgetConfiguration.clearRefinements,
+                            includedAttributes: originalIncludedAttributes.filter(attr => attr !== 'mp_seller_id')
+                        };
+                    } else {
+                        // If no includedAttributes, use excludedAttributes
+                        allWidgetConfiguration.clearRefinements = {
+                            ...allWidgetConfiguration.clearRefinements,
+                            excludedAttributes: ['mp_seller_id']
+                        };
+                    }
+                }
+
+                if (allWidgetConfiguration.hierarchicalMenu) {
+                    allWidgetConfiguration.hierarchicalMenu.forEach((menu, index) => {
+                        if (menu.attributes && menu.attributes.includes('categories.level0')) {
+                            allWidgetConfiguration.hierarchicalMenu[index] = {
+                                ...menu,
+                                panelOptions: {
+                                    ...menu.panelOptions,
+                                    hidden: function(options) {
+                                        // Always hide hierarchicalMenu on category pages (using backend widget instead)
+                                        if (algoliaConfig.isCategoryPage && algoliaConfig.categoryId) {
+                                            return true;
+                                        }
+
+                                        if (!options.results) return true;
+
+                                        const hierarchicalFacet = options.results.hierarchicalFacets?.find(f =>
+                                            f.name === 'categories.level0'
+                                        );
+
+                                        if (!hierarchicalFacet || !hierarchicalFacet.data) return true;
+
+                                        const facetDataLength = hierarchicalFacet.data.length;
+
+                                        // Check min_options requirement
+                                        const minOptions = getFacetMinOptions('categories.level0');
+                                        if (minOptions > 0 && facetDataLength < minOptions) {
+                                            return true;
+                                        }
+
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }
+
+                // Dynamic Facets: Collect eligible widgets if enabled
+                if (typeof window.collectDynamicFacetsWidgets === 'function') {
+                    allWidgetConfiguration = window.collectDynamicFacetsWidgets(allWidgetConfiguration);
+                }
+
+                return allWidgetConfiguration;
+            });
+
+            algolia.registerHook('beforeInstantsearchStart', function (search) {
+                searchInstance = search;
+
+                // Add backend categories widget on category pages
+                if (algoliaConfig.isCategoryPage && algoliaConfig.categoryId) {
+                    const renderBackendCategories = async () => {
+                        const data = await categoriesPromise;
+
+                        if (data && data.categories && data.categories.length > 0) {
+                            const facetsContainer = document.querySelector('#instant-search-facets-container');
+                            if (!facetsContainer) return;
+
+                            // Create the full container dynamically
+                            const container = document.createElement('div');
+                            container.id = 'custom-backend-categories';
+                            container.className = 'ais-Panel';
+
+                            container.innerHTML = `
+                                <div class="ais-Panel-header">
+                                    <div class="name">${algoliaConfig.translations.categories || 'Categories'}</div>
+                                </div>
+                                <div class="ais-Panel-body">
+                                    ${data.categories.map(cat => `
+                                        <a href="${cat.url || '#'}" class="flex items-center gap-2 py-2 text-black hover:text-red">
+                                            ${cat.image ? `<img src="${cat.image}" alt="${cat.name}" class="w-8 h-8 object-cover rounded">` : ''}
+                                            <span class="text-sm">${cat.name}</span>
+                                        </a>`
+                                    ).join('')}
+                                </div>
+                            `;
+
+                            facetsContainer.prepend(container);
+                        }
+                    };
+
+                    const customBackendCategoriesWidget = {
+                        $$type: 'retif.backendCategories',
+                        init() {
+                            renderBackendCategories();
+                        },
+                        render() {
+                            // Silence
+                        },
+                        dispose() {
+                            const container = document.querySelector('#custom-backend-categories');
+                            if (container) container.remove();
+                        }
+                    };
+
+                    search.addWidgets([customBackendCategoriesWidget]);
+                }
+
+                // Dynamic Facets: Initialize custom dynamic widget if enabled
+                if (typeof window.initAlgoliaDynamicFacets === 'function') {
+                    window.initAlgoliaDynamicFacets(search, algoliaBundle);
+                }
+
+                // Event listener triggered on each render of the Algolia search UI
+                search.on('render', () => {
+                    // Push GTM data for search results tracking
+                    if (typeof window.pushAlgoliaGTMData === 'function') {
+                        window.pushAlgoliaGTMData(search.helper.state, search.helper.lastResults);
+                    }
+
+                    // Handle Mirakl ads logic
+                    if (!miraklFetching) {
+                        miraklFetching = true;
+
+                        const params = {};
+
+                        if (algoliaConfig.isCategoryPage && algoliaConfig.categoryId) {
+                            params.categoryId = algoliaConfig.categoryId;
+                        } else {
+                            params.keywords = search.helper.state.query;
+                        }
+
+                        // Fetch Mirakl product ads from the backend
+                        if (params.categoryId || params.keywords) {
+                            fetch('/retif_mirakl/ads/fetch?' + new URLSearchParams(params))
+                                .then(response => response.json())
+                                .then(data => {
+                                    // If ads are returned, store them and mark them as loaded
+                                    if (data.productAds && data.productAds[0] && data.productAds[0].length > 0) {
+                                        miraklProductAds = data.productAds;
+                                        // Refresh the search to trigger another render with ads
+                                        search.refresh();
+
+                                        // Push ads_impression event to GTM with all ad IDs
+                                        if (window.dataLayer) {
+                                            const adIds = [];
+                                            data.productAds.forEach((adUnit) => {
+                                                adUnit.forEach((ad) => {
+                                                    if (ad.ad_id) {
+                                                        adIds.push(ad.ad_id);
+                                                    }
+                                                });
+                                            });
+                                            window.dataLayer.push({
+                                                event: 'ads_impression',
+                                                adIds: adIds,
+                                                location: algoliaConfig.isCategoryPage && algoliaConfig.categoryId ? 'category' : 'search'
+                                            });
+                                        }
+                                    }
+                                }).then(() => {
+                                    miraklLoaded = true;
+                                })
+                        }
+                    }
+
+                    // If Mirakl ads are loaded and available
+                    if (miraklLoaded && miraklProductAds.length > 0) {
+                        const elements = document.querySelectorAll('[data-ad-position]');
+
+                        // If filters are active, hide the ad elements
+                        if (hasActiveFilters(search.helper.state)) {
+                            elements.forEach(el => {
+                                el.parentElement?.classList.add('hidden');
+                            });
+                        } else {
+                            // Otherwise, reposition and show ads in the hits list
+                            const hitsList = document.querySelector('.ais-Hits-list:not(.ais-Hits-list--skeleton)');
+
+                            elements.forEach(el => {
+                                const hits = Array.from(hitsList.children);
+                                const parent = el.parentElement;
+                                const position = parseInt(el.dataset.adPosition);
+
+                                // If the current position of the ad is incorrect, move it to the right position
+                                if (hits && parent && position && hits.indexOf(parent) !== position) {
+                                    const target = hits[position];
+                                    hitsList.insertBefore(parent, target || null);
+                                }
+
+                                // Make sure the ad is visible
+                                parent?.classList.remove('hidden');
+                            });
+                        }
+                    }
+
+                    // Add toggle functionality to filter panel headers (for mobile / collapsible UI)
+                    if (!document.body.dataset.aisPanelDelegationAdded) {
+                        document.addEventListener('click', (event) => {
+                            const panelHeader = event.target.closest('.ais-Panel-header');
+                            if (!panelHeader) return;
+
+                            const panel = panelHeader.closest('.ais-Panel');
+                            if (panel) {
+                                panel.classList.toggle('ais-Panel--visible');
+                            }
+                        });
+
+                        document.body.dataset.aisPanelDelegationAdded = 'true';
+                    }
+
+                    // Dispatch redirect event for redirect handler if redirect URL is present
+                    if (search.helper.lastResults?.renderingContent?.redirect) {
+                        document.dispatchEvent(new CustomEvent('algolia:instantsearch-results', {
+                            detail: { results: search.helper.lastResults }
+                        }));
+                    }
+
+                    // Inject campaign block at position 8 in the product grid (page 1 only)
+                    // Always reposition to account for Mirakl ads shifting the DOM
+                    const isFirstPage = !search.helper.state.page || search.helper.state.page === 0;
+                    const campaignHtml = document.querySelector('[data-campaign-product-grid]');
+                    const campaignHtmlContent = campaignHtml && campaignHtml.querySelector('*');
+
+                    if (campaignHtmlContent) {
+                        const hitsList = document.querySelector('.ais-Hits-list:not(.ais-Hits-list--skeleton)');
+                        if (hitsList) {
+                            let campaignLi = hitsList.querySelector('[data-campaign-product-grid]')?.closest('.ais-Hits-item');
+
+                            if (campaignLi) {
+                                // Remove from current position before reinserting at correct index
+                                campaignLi.remove();
+                            } else {
+                                campaignLi = document.createElement('li');
+                                campaignLi.classList.add('ais-Hits-item', 'col-span-1', 'sm:col-span-2');
+                                campaignLi.appendChild(campaignHtml);
+                            }
+
+                            if (isFirstPage) {
+                                campaignLi.classList.remove('hidden');
+                            } else {
+                                campaignLi.classList.add('hidden');
+                            }
+
+                            const items = hitsList.children;
+                            const position = Math.min(10, items.length);
+                            hitsList.insertBefore(campaignLi, items[position] || null);
+                        }
+                    }
+
+                    // Remove skeleton loaders once hits are rendered
+                    if (!skeletonRemoved) {
+                        const skeletonContainer = document.querySelector('#algolia-search-results-container-skeleton');
+                        const hasResults = search.helper.lastResults && search.helper.lastResults.nbHits >= 0;
+
+                        // Remove skeleton if hits are rendered OR if we have confirmed results (even if empty)
+                        if (skeletonContainer && hasResults) {
+                            // Wait for the next frame to ensure visual rendering is complete
+                            requestAnimationFrame(() => {
+                                skeletonContainer.remove();
+                                skeletonRemoved = true;
+                            });
+                        }
+                    }
+                });
+
+                return search;
+            });
+
+            // Load and initialize redirect handler first (must be ready before InstantSearch starts)
+            const redirectPromise = algoliaConfig.redirectScript && algoliaConfig.instant?.redirects?.enabled
+                ? loadScript(algoliaConfig.redirectScript).then(() => {
+                    if (typeof initAlgoliaRedirect === 'function') {
+                        initAlgoliaRedirect();
+                    }
+                })
+                : Promise.resolve();
+
+            // Wait for redirect handler to be ready, then start InstantSearch
+            redirectPromise.then(() => {
+                algoliaCommon();
+                initAlgoliaInstantSearch();
+            });
+
+            // Load and initialize insights tracking (can load in parallel)
+            if (algoliaConfig.insightsScript && algoliaConfig.ccAnalytics && algoliaConfig.ccAnalytics.enabled && algoliaConfig.insightsAnalyticsLibScript) {
+                // Load analytics lib first, then insights
+                loadScript(algoliaConfig.insightsAnalyticsLibScript).then(() => {
+                    return loadScript(algoliaConfig.insightsScript);
+                }).then(() => {
+                    if (typeof initAlgoliaInsights === 'function') {
+                        initAlgoliaInsights();
+                    }
+                });
+            }
+        })
+    }
+
+    // Initialize autocomplete if enabled
+    if (algoliaConfig.autocomplete.enabled) {
+        (async () => {
+            await initAlgoliaAutoComplete();
+            /*  const input = document.querySelector('#algolia-autocomplete-container input');
+            if (input) {
+                input.focus();
+            } */
+        })();
+    }
+
+    // Initialize instant search if enabled
+    if (algoliaConfig.instant.enabled && algoliaConfig.isSearchPage) {
+        initInstantSearch();
+    }
+};

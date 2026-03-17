@@ -1,0 +1,93 @@
+/**
+ * GTM tracking for Algolia search results
+ */
+
+(function () {
+    if (!algoliaConfig || !window.dataLayer) return;
+
+    // Function to push GTM data for Algolia search results
+    window.pushAlgoliaGTMData = function (searchState, searchResults) {
+        if (!searchState || !searchResults) return;
+
+        // Extract filters from search state
+        const getActiveFilters = function (state) {
+            const filters = [];
+
+            // Create mapping from attribute code to label using algoliaConfig.facets
+            const getAttributeLabel = function (attributeCode) {
+                if (algoliaConfig.facets) {
+                    const facet = algoliaConfig.facets.find(
+                        (f) => f.attribute === attributeCode
+                    );
+                    if (facet && facet.label) {
+                        return facet.label;
+                    }
+                }
+                // Fallback to attribute code if no label found
+                return attributeCode;
+            };
+
+            const refinementGroups = [
+                state.facetsRefinements,
+                state.disjunctiveFacetsRefinements,
+                state.hierarchicalFacetsRefinements,
+                state.numericRefinements,
+            ];
+
+            refinementGroups.forEach((group) => {
+                if (!group) return;
+
+                Object.entries(group).forEach(([key, val]) => {
+                    if (key.startsWith("visibility_search")) return;
+                    if (val == null) return;
+
+                    let isActive = false;
+
+                    if (Array.isArray(val)) {
+                        isActive = val.length > 0;
+                    } else if (typeof val === "object") {
+                        isActive = Object.values(val).some((v) =>
+                            Array.isArray(v) ? v.length > 0 : v != null
+                        );
+                    } else {
+                        isActive = true;
+                    }
+
+                    if (isActive) {
+                        // Use label instead of attribute code
+                        filters.push(getAttributeLabel(key));
+                    }
+                });
+            });
+
+            return filters.join(",");
+        };
+
+        // Determine result type
+        const getResultType = function (results, state) {
+            if (results.nbHits === 0) return "noresult";
+            // Check if search was corrected (typo correction)
+            if (results.query !== state.query) return "modifier";
+            return "result";
+        };
+
+        // Get current sort order - return index name directly
+        const getSortBy = function (searchState, searchResults) {
+            return searchResults.index || searchState.index || "relevance";
+        };
+
+        const gtmData = {
+            event: "search_result",
+            searchTerm: searchState.query || "",
+            resultCount: searchResults.nbHits || 0,
+            resultType: getResultType(searchResults, searchState),
+            resultSort: getSortBy(searchState, searchResults),
+            searchFilter: getActiveFilters(searchState),
+        };
+
+        // Push to dataLayer
+        if (window.dataLayer) {
+            dataLayer.push(gtmData);
+        }
+    };
+})();
